@@ -17,9 +17,11 @@
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
+import random
 import re
 import sys
 from datetime import datetime
@@ -227,6 +229,62 @@ def fetch_prompt_items(posted_items):
 
 
 # ---------------------------------------------------------------------------
+# "پرامپت هنری روز" - همیشه به‌عنوان آخرین پست هر اجرا ارسال می‌شود
+# ---------------------------------------------------------------------------
+def fetch_art_prompt_of_the_run(posted_items, max_tries=3):
+    """
+    گرفتن یک عکس تولیدشده با هوش مصنوعی + پرامپت دقیقی که برایش استفاده
+    شده، از API عمومی و رایگان Civitai. چند بار تلاش می‌کند تا موردی پیدا
+    کند که قبلاً پست نشده و پرامپت معتبر (غیرخالی) داشته باشد.
+    """
+    if not config.ENABLE_ART_PROMPT_OF_THE_RUN:
+        return None
+
+    for _ in range(max_tries):
+        try:
+            response = requests.get(
+                config.CIVITAI_API_URL,
+                params={
+                    "limit": 20,
+                    "sort": config.CIVITAI_SORT,
+                    "nsfw": "false",
+                },
+                headers={"User-Agent": "Mozilla/5.0 (compatible; AINewsBot/1.0)"},
+                timeout=15,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("خطا در فراخوانی Civitai: %s", exc)
+            return None
+
+        items = data.get("items", [])
+        random.shuffle(items)  # تا هر بار همون تصویر تکراری نیاد
+
+        for image in items:
+            image_id = image.get("id")
+            unique_key = f"art-{image_id}"
+            prompt_text = (image.get("meta") or {}).get("prompt")
+            image_url = image.get("url")
+
+            if not image_id or not prompt_text or not image_url:
+                continue
+            if unique_key in posted_items:
+                continue
+
+            return {
+                "type": "art_prompt",
+                "unique_key": unique_key,
+                "title": "AI Art Prompt of the Run",
+                "prompt_text": prompt_text.strip()[:500],
+                "image_url": image_url,
+            }
+
+    logger.info("پرامپت هنری جدیدی (که قبلاً پست نشده) پیدا نشد.")
+    return None
+
+
+# ---------------------------------------------------------------------------
 # ساخت پیام نهایی (با بازنویسی اختیاری Groq)
 # ---------------------------------------------------------------------------
 def generate_catchy_post_groq(item, attempt=0):
@@ -314,6 +372,18 @@ def generate_catchy_post_groq(item, attempt=0):
 
 
 def build_message(item):
+    # پرامپت هنری را از Groq رد نمی‌کنیم، چون بازنویسی می‌تواند پرامپت
+    # واقعی و کاربردی را خراب کند - خواننده باید بتواند دقیقاً همان متن را
+    # کپی کند.
+    if item["type"] == "art_prompt":
+        prompt_text = html.escape(item["prompt_text"])
+        return (
+            f"🎨 <b>AI Art Prompt of the Run</b>\n\n"
+            f"<code>{prompt_text}</code>\n\n"
+            f"👆 Copy this prompt and try it yourself!\n\n"
+            f"#AIArt #StableDiffusion #PromptOfTheDay"
+        )
+
     body = None
     if config.GROQ_API_KEY:
         body = generate_catchy_post_groq(item)
@@ -388,8 +458,9 @@ async def run_once():
 
     news_items = fetch_news_items(posted_items)
     prompt_items = fetch_prompt_items(posted_items)
+    art_prompt_item = fetch_art_prompt_of_the_run(posted_items)
 
-    if not news_items and not prompt_items:
+    if not news_items and not prompt_items and not art_prompt_item:
         logger.info("مورد جدیدی برای پست پیدا نشد.")
         return
 
@@ -409,6 +480,11 @@ async def run_once():
             skipped_count,
             config.MAX_TOTAL_ITEMS_PER_RUN,
         )
+
+    # پرامپت هنری همیشه به‌عنوان آخرین پست این اجرا اضافه می‌شود (خارج از
+    # سقف بالا)، تا هر اجرا با یک پرامپت جالب + عکس نمونه تمام شود.
+    if art_prompt_item:
+        items_to_post.append(art_prompt_item)
 
     for item in items_to_post:
         message = build_message(item)
