@@ -21,7 +21,6 @@ import html
 import json
 import logging
 import os
-import random
 import re
 import sys
 from datetime import datetime
@@ -231,56 +230,137 @@ def fetch_prompt_items(posted_items):
 # ---------------------------------------------------------------------------
 # "پرامپت هنری روز" - همیشه به‌عنوان آخرین پست هر اجرا ارسال می‌شود
 # ---------------------------------------------------------------------------
-def fetch_art_prompt_of_the_run(posted_items, max_tries=3):
+def fetch_image_prompt_of_the_run(posted_items, max_posts_to_scan=None):
     """
-    گرفتن یک عکس تولیدشده با هوش مصنوعی + پرامپت دقیقی که برایش استفاده
-    شده، از API عمومی و رایگان Civitai. چند بار تلاش می‌کند تا موردی پیدا
-    کند که قبلاً پست نشده و پرامپت معتبر (غیرخالی) داشته باشد.
+    جستجوی هدفمند در چند ساب‌ردیت برای پیدا کردن پستی که یک "پرامپت ویرایش
+    عکس" (مثل پرامپت‌های بهبود کیفیت که با ChatGPT/Gemini روی عکس آپلودی
+    کار می‌کنند) به اشتراک گذاشته و عکس هم دارد. از JSON عمومی و رایگان
+    خود ردیت استفاده می‌شود.
     """
-    if not config.ENABLE_ART_PROMPT_OF_THE_RUN:
+    if not config.ENABLE_IMAGE_PROMPT_OF_THE_RUN:
         return None
 
-    for _ in range(max_tries):
+    candidates = []
+
+    for subreddit in config.IMAGE_PROMPT_SUBREDDITS:
+        url = f"https://www.reddit.com/r/{subreddit}/top.json"
         try:
             response = requests.get(
-                config.CIVITAI_API_URL,
+                url,
                 params={
-                    "limit": 20,
-                    "sort": config.CIVITAI_SORT,
-                    "nsfw": "false",
+                    "t": config.IMAGE_PROMPT_TIME_FILTER,
+                    "limit": config.IMAGE_PROMPT_LIMIT_PER_SUBREDDIT,
                 },
                 headers={"User-Agent": "Mozilla/5.0 (compatible; AINewsBot/1.0)"},
                 timeout=15,
             )
+            if response.status_code == 429:
+                logger.warning("ردیت rate-limit کرد برای r/%s", subreddit)
+                continue
             response.raise_for_status()
             data = response.json()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("خطا در فراخوانی Civitai: %s", exc)
-            return None
+            logger.warning("خطا در خواندن ردیت r/%s: %s", subreddit, exc)
+            continue
 
-        items = data.get("items", [])
-        random.shuffle(items)  # تا هر بار همون تصویر تکراری نیاد
-
-        for image in items:
-            image_id = image.get("id")
-            unique_key = f"art-{image_id}"
-            prompt_text = (image.get("meta") or {}).get("prompt")
-            image_url = image.get("url")
-
-            if not image_id or not prompt_text or not image_url:
+        for child in data.get("data", {}).get("children", []):
+            post = child.get("data", {})
+            permalink = post.get("permalink")
+            if not permalink:
                 continue
+            unique_key = f"imgprompt-{permalink}"
             if unique_key in posted_items:
                 continue
 
-            return {
-                "type": "art_prompt",
-                "unique_key": unique_key,
-                "title": "AI Art Prompt of the Run",
-                "prompt_text": prompt_text.strip()[:500],
-                "image_url": image_url,
-            }
+            title = post.get("title", "")
+            selftext = post.get("selftext", "")
+            combined_text = f"{title} {selftext}".lower()
 
-    logger.info("پرامپت هنری جدیدی (که قبلاً پست نشده) پیدا نشد.")
+            # باید حداقل یکی از کلمات کلیدی پرامپت ویرایش عکس را داشته باشد
+            if not any(kw in combined_text for kw in config.IMAGE_PROMPT_KEYWORDS):
+                continue
+
+            # باید عکس هم داشته باشد (وگرنه به‌دردمون نمی‌خورد)
+            image_url = extract_reddit_image_url(post)
+            if not image_url:
+                continue
+
+            candidates.append(
+                {
+                    "type": "image_prompt",
+                    "unique_key": unique_key,
+                    "title": title,
+                    "selftext": selftext,
+                    "link": f"https://reddit.com{permalink}",
+                    "subreddit": subreddit,
+                    "image_url": image_url,
+                    "score": post.get("score", 0),
+                }
+            )
+
+    if not candidates:
+        logger.info("پست جدیدی برای «پرامپت ویرایش عکس» پیدا نشد.")
+        return None
+
+    # موردی که بیشترین امتیاز/لایک را دارد انتخاب می‌شود
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    best = candidates[0]
+
+    # تلاش برای استخراج متن دقیق پرامپت از داخل متن پست
+    best["prompt_text"] = extract_prompt_text(best["selftext"]) or best["title"]
+    return best
+
+
+def extract_reddit_image_url(post):
+    """استخراج لینک عکس از یک پست ردیت (چند فرمت مختلف را پوشش می‌دهد)."""
+    # حالت ۱: پست مستقیماً یک عکس است
+    if post.get("post_hint") == "image" and post.get("url"):
+        return post["url"]
+
+    # حالت ۲: از فیلد preview.images
+    preview = post.get("preview", {})
+    images = preview.get("images", [])
+    if images:
+        source_url = images[0].get("source", {}).get("url")
+        if source_url:
+            # ردیت کاراکترهای HTML entity را escape می‌کند (&amp; به‌جای &)
+            return source_url.replace("&amp;", "&")
+
+    # حالت ۳: گالری چند-عکسی - اولین عکس را برمی‌داریم
+    gallery_meta = post.get("media_metadata")
+    if gallery_meta:
+        for media in gallery_meta.values():
+            source = media.get("s", {})
+            if source.get("u"):
+                return source["u"].replace("&amp;", "&")
+
+    return None
+
+
+def extract_prompt_text(selftext):
+    """
+    تلاش برای پیدا کردن متن دقیق پرامپت داخل متن پست - معمولاً بین
+    نقل‌قول یا بلاک کد نوشته می‌شود. اگر پیدا نشد، خود selftext (کوتاه‌شده)
+    برگردانده می‌شود.
+    """
+    if not selftext:
+        return None
+
+    # حالت ۱: داخل بلاک کد مارک‌داون (```...```)
+    code_block_match = re.search(r"```(.*?)```", selftext, re.DOTALL)
+    if code_block_match:
+        return code_block_match.group(1).strip()[:600]
+
+    # حالت ۲: داخل نقل‌قول بلند (بین دو "")
+    quote_match = re.search(r'"([^"]{40,600})"', selftext)
+    if quote_match:
+        return quote_match.group(1).strip()
+
+    # حالت ۳: خود متن پست (اگر به اندازه‌ی کافی طولانی باشد که یک پرامپت باشد)
+    clean_text = selftext.strip()
+    if len(clean_text) >= 40:
+        return clean_text[:600]
+
     return None
 
 
@@ -372,16 +452,17 @@ def generate_catchy_post_groq(item, attempt=0):
 
 
 def build_message(item):
-    # پرامپت هنری را از Groq رد نمی‌کنیم، چون بازنویسی می‌تواند پرامپت
-    # واقعی و کاربردی را خراب کند - خواننده باید بتواند دقیقاً همان متن را
-    # کپی کند.
-    if item["type"] == "art_prompt":
+    # پرامپت ویرایش عکس را از Groq رد نمی‌کنیم، چون بازنویسی می‌تواند
+    # پرامپت واقعی و کاربردی را خراب کند - خواننده باید بتواند دقیقاً همان
+    # متن را کپی کند.
+    if item["type"] == "image_prompt":
         prompt_text = html.escape(item["prompt_text"])
         return (
-            f"🎨 <b>AI Art Prompt of the Run</b>\n\n"
+            f"🖼️ <b>Image Prompt of the Run</b>\n\n"
             f"<code>{prompt_text}</code>\n\n"
-            f"👆 Copy this prompt and try it yourself!\n\n"
-            f"#AIArt #StableDiffusion #PromptOfTheDay"
+            f"👆 Copy this prompt, upload your photo to ChatGPT or Gemini, "
+            f"and try it yourself!\n\n"
+            f"#AIPrompts #ChatGPT #Gemini #PhotoEditing"
         )
 
     body = None
@@ -458,9 +539,9 @@ async def run_once():
 
     news_items = fetch_news_items(posted_items)
     prompt_items = fetch_prompt_items(posted_items)
-    art_prompt_item = fetch_art_prompt_of_the_run(posted_items)
+    image_prompt_item = fetch_image_prompt_of_the_run(posted_items)
 
-    if not news_items and not prompt_items and not art_prompt_item:
+    if not news_items and not prompt_items and not image_prompt_item:
         logger.info("مورد جدیدی برای پست پیدا نشد.")
         return
 
@@ -481,10 +562,10 @@ async def run_once():
             config.MAX_TOTAL_ITEMS_PER_RUN,
         )
 
-    # پرامپت هنری همیشه به‌عنوان آخرین پست این اجرا اضافه می‌شود (خارج از
-    # سقف بالا)، تا هر اجرا با یک پرامپت جالب + عکس نمونه تمام شود.
-    if art_prompt_item:
-        items_to_post.append(art_prompt_item)
+    # پرامپت ویرایش عکس همیشه به‌عنوان آخرین پست این اجرا اضافه می‌شود
+    # (خارج از سقف بالا)، تا هر اجرا با یک پرامپت جالب + عکس نمونه تمام شود.
+    if image_prompt_item:
+        items_to_post.append(image_prompt_item)
 
     for item in items_to_post:
         message = build_message(item)
