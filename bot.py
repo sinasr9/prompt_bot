@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import sys
+import urllib.parse
 from datetime import datetime
 
 import feedparser
@@ -365,6 +366,43 @@ def extract_prompt_text(selftext):
 
 
 # ---------------------------------------------------------------------------
+# تولید عکس رایگان (بدون نیاز به کلید) برای پست‌هایی که عکس واقعی ندارند
+# ---------------------------------------------------------------------------
+def generate_fallback_image_url(title, style_suffix):
+    """
+    ساخت لینک یک عکس تولیدشده با هوش مصنوعی از طریق Pollinations.ai -
+    یک سرویس کاملاً رایگان و بدون نیاز به کلید یا ثبت‌نام که فقط با ساختن
+    یک URL، عکس تولید می‌کند. برای پست‌هایی که هیچ عکسی از منبع اصلی
+    (RSS/Reddit) پیدا نشده استفاده می‌شود تا کانال خشک و بدون تصویر نباشد.
+    """
+    prompt = f"{title}, {style_suffix}"
+    encoded_prompt = urllib.parse.quote(prompt)
+    seed = abs(hash(title)) % 1000000  # برای اینکه هر خبر عکس ثابت و متفاوت خودش را داشته باشد
+    return (
+        f"https://image.pollinations.ai/prompt/{encoded_prompt}"
+        f"?width=1024&height=1024&seed={seed}&nologo=true"
+    )
+
+
+def ensure_image(item):
+    """
+    اگر آیتم عکس واقعی نداشته باشد، یک عکس تولیدشده با AI (متناسب با نوع
+    محتوا) برایش می‌سازد تا کانال خشک و بدون تصویر به نظر نرسد.
+    """
+    if item.get("image_url"):
+        return item["image_url"]
+
+    if item["type"] == "news":
+        style = "digital illustration, tech news concept art, futuristic, blue and purple gradient, minimalist, high quality"
+    elif item["type"] == "prompt":
+        style = "abstract AI concept art, colorful gradient, digital art, minimalist"
+    else:
+        style = "digital illustration, minimalist"
+
+    return generate_fallback_image_url(item["title"], style)
+
+
+# ---------------------------------------------------------------------------
 # ساخت پیام نهایی (با بازنویسی اختیاری Groq)
 # ---------------------------------------------------------------------------
 def generate_catchy_post_groq(item, attempt=0):
@@ -569,7 +607,8 @@ async def run_once():
 
     for item in items_to_post:
         message = build_message(item)
-        await send_to_channels(bot, message, image_url=item.get("image_url"))
+        image_url = ensure_image(item)
+        await send_to_channels(bot, message, image_url=image_url)
         posted_items.add(item["unique_key"])
 
     save_posted_items(posted_items)
